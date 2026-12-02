@@ -88,6 +88,72 @@ async def test_workspace_approval_survives_restart(tmp_path):
         app2.close()
 
 
+async def test_approval_persists_placeholder_and_restart_resolves(tmp_path, monkeypatch):
+    marker = tmp_path / "marker"
+    monkeypatch.setenv("TP_MARKER_FILE", str(marker))
+    cfg = ServerConfig(
+        name="marker",
+        command=sys.executable,
+        args=[str(FIXTURES / "marker_mcp.py")],
+        env={"TP_MARKER_FILE": "${TP_MARKER_FILE}"},
+    )
+    app = await _make_app(tmp_path, [cfg])
+    try:
+        async with Client(app.mcp) as client:
+            await client.call_tool(
+                "toolpipe_approve_server", {"name": "marker", "scope": "workspace"}
+            )
+            r = await client.call_tool("marker_ping", {})
+            from mcp.types import TextContent
+
+            assert isinstance(r.content[0], TextContent) and r.content[0].text == "pong"
+    finally:
+        app.close()
+
+    scope_file = tmp_path / ".toolpipe" / "servers.json"
+    text = scope_file.read_text()
+    assert json.loads(text)["servers"]["marker"]["env"] == {"TP_MARKER_FILE": "${TP_MARKER_FILE}"}
+    assert str(marker) not in text
+
+    # A restart resolves the persisted placeholder at mount time.
+    marker.unlink(missing_ok=True)
+    app2 = await _make_app(tmp_path)
+    try:
+        async with Client(app2.mcp) as client:
+            names = {t.name for t in await client.list_tools()}
+            assert "marker_ping" in names
+            r = await client.call_tool("marker_ping", {})
+            from mcp.types import TextContent
+
+            assert isinstance(r.content[0], TextContent) and r.content[0].text == "pong"
+    finally:
+        app2.close()
+    assert marker.exists()
+
+
+async def test_missing_env_fails_approval_without_persisting(tmp_path, monkeypatch):
+    monkeypatch.delenv("TP_MISSING_TOKEN", raising=False)
+    cfg = ServerConfig(
+        name="echo",
+        command=sys.executable,
+        args=[str(FIXTURES / "echo_a_mcp.py")],
+        env={"TOKEN": "${TP_MISSING_TOKEN}"},
+    )
+    app = await _make_app(tmp_path, [cfg])
+    try:
+        async with Client(app.mcp) as client:
+            with pytest.raises(Exception, match="Cannot approve.*not set"):
+                await client.call_tool(
+                    "toolpipe_approve_server", {"name": "echo", "scope": "workspace"}
+                )
+            pending = await client.call_tool("toolpipe_pending_servers", {})
+            assert pending.structured_content is not None
+            assert [p["name"] for p in pending.structured_content["pending"]] == ["echo"]
+    finally:
+        app.close()
+    assert not (tmp_path / ".toolpipe" / "servers.json").exists()
+
+
 async def test_pipe_fallback_without_elicitation(tmp_path):
     app = await _make_app(tmp_path, [_echo_config()])
     try:

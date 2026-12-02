@@ -13,8 +13,11 @@ from toolpipe.config import load_config
 from toolpipe.errors import ConfigurationError, ToolPipeError
 from toolpipe.models import ToolPipeConfig
 from toolpipe.results.cleanup import periodic_cleanup, run_startup_cleanup
+from toolpipe.results.doctor import run_doctor
 from toolpipe.results.manager import ResultManager
 from toolpipe.server.app import create_app
+from toolpipe.server.consent import always_scope_path, workspace_scope_path
+from toolpipe.tools._common import result_info_payload
 from toolpipe.utils.sizes import format_bytes
 from toolpipe.utils.time import parse_iso, utc_now
 
@@ -39,11 +42,30 @@ def build_parser() -> argparse.ArgumentParser:
     results_p = sub.add_parser("results", help="List stored results.")
     results_p.add_argument("--config", default="toolpipe.toml")
 
+    pin_p = sub.add_parser("pin", help="Pin a stored result against expiry/cleanup.")
+    pin_p.add_argument("ref")
+    pin_p.add_argument("--config", default="toolpipe.toml")
+
+    unpin_p = sub.add_parser("unpin", help="Unpin a stored result and restart its TTL.")
+    unpin_p.add_argument("ref")
+    unpin_p.add_argument("--config", default="toolpipe.toml")
+
+    extend_p = sub.add_parser("extend", help="Extend a stored result's expiry.")
+    extend_p.add_argument("ref")
+    extend_p.add_argument("--ttl-seconds", type=int, required=True)
+    extend_p.add_argument("--config", default="toolpipe.toml")
+
     stats_p = sub.add_parser("stats", help="Show result store metrics.")
     stats_p.add_argument("--config", default="toolpipe.toml")
 
     clean_p = sub.add_parser("clean", help="Remove expired results.")
     clean_p.add_argument("--config", default="toolpipe.toml")
+
+    doctor_p = sub.add_parser(
+        "doctor",
+        help="Read-only integrity check of the result store and scope files (exits 1 on problems).",
+    )
+    doctor_p.add_argument("--config", default="toolpipe.toml")
     return p
 
 
@@ -182,20 +204,25 @@ def _inspect(config_path: str, ref: str) -> None:
         raise SystemExit(1)
     finally:
         manager.close()
-    print(
-        json.dumps(
-            {
-                "ref": info.ref,
-                "content_type": info.content_type,
-                "size_bytes": info.size_bytes,
-                "source_tool": info.source_tool,
-                "created_at": info.created_at,
-                "expires_at": info.expires_at,
-                "preview": json.loads(info.preview_json) if info.preview_json else None,
-            },
-            indent=2,
-        )
-    )
+    print(json.dumps(result_info_payload(info), indent=2))
+
+
+def _lifecycle(config_path: str, ref: str, action: str, ttl_seconds: int | None = None) -> None:
+    _, manager = _open_manager(config_path)
+    try:
+        if action == "pin":
+            info = manager.pin(ref)
+        elif action == "unpin":
+            info = manager.unpin(ref)
+        else:
+            assert ttl_seconds is not None
+            info = manager.extend(ref, ttl_seconds)
+    except ToolPipeError as e:
+        print(f"toolpipe: {e}", file=sys.stderr)
+        raise SystemExit(1)
+    finally:
+        manager.close()
+    print(json.dumps(result_info_payload(info), indent=2))
 
 
 def _results(config_path: str) -> None:
@@ -205,11 +232,13 @@ def _results(config_path: str) -> None:
     finally:
         manager.close()
     now = utc_now()
-    print(f"{'REF':<24} {'TYPE':<18} {'SIZE':<10} {'AGE':<6} {'EXPIRES'}")
+    print(f"{'REF':<24} {'TYPE':<18} {'SIZE':<10} {'AGE':<6} {'PIN':<4} {'SERVER':<16} {'EXPIRES'}")
     for row in rows:
         print(
             f"{row.ref:<24} {row.content_type:<18} {format_bytes(row.size_bytes):<10} "
-            f"{_rel(row.created_at, now):<6} {_rel_remaining(row.expires_at, now)}"
+            f"{_rel(row.created_at, now):<6} {('yes' if row.pinned else '-'):<4} "
+            f"{(row.source_server or '-'):<16} "
+            f"{_rel_remaining(row.expires_at, now)}"
         )
 
 
@@ -224,9 +253,39 @@ def _stats(config_path: str) -> None:
     print(f"Bytes virtualized:           {format_bytes(stats['virtualized_bytes'])}")
     print(f"Bytes returned as refs:      {format_bytes(stats['reference_response_bytes'])}")
     print(f"Estimated bytes avoided:     {format_bytes(stats['estimated_bytes_avoided'])}")
+    print(f"Unsupported results:         {stats['unsupported_results']}")
+    print(f"Virtualization failures:     {stats['virtualization_failures']}")
+    print(f"Downstream errors:           {stats['downstream_errors']}")
+    print(f"Downstream timeouts:         {stats['downstream_timeouts']}")
     print(f"Pipe calls:                  {stats['pipe_calls']}")
+    print(f"Released results:            {stats['released_results']}")
+    print(f"Expired results:             {stats['expired_results']}")
+    print(f"Cleaned results:             {stats['cleaned_results']}")
+    print(f"Cleanup runs:                {stats['cleanup_runs']}")
+    print(f"Cleanup failures:            {stats['cleanup_failures']}")
+    print(f"Selected results:            {stats['selected_results']}")
     print(f"Stored results:              {stats['stored_results']}")
+    print(f"Pinned results:              {stats['pinned_results']}")
     print(f"Current storage:             {format_bytes(stats['current_storage_bytes'])}")
+    print("Counters are cumulative; stored/pinned results and storage are current state.")
+
+
+def _doctor(config_path: str) -> None:
+    # Config loading is read-only; the store is deliberately not opened here so
+    # diagnostics cannot run migrations, cleanup, or counter writes.
+    config = load_config(config_path)
+    storage_dir = config.results.storage_dir
+    report = run_doctor(
+        storage_dir,
+        [workspace_scope_path(storage_dir), always_scope_path()],
+    )
+    for line in report.checks:
+        print(line)
+    if report.ok:
+        print("doctor: no integrity problems found.")
+    else:
+        print(f"doctor: {len(report.problems)} problem(s) found.")
+        raise SystemExit(1)
 
 
 def _clean(config_path: str) -> None:
@@ -248,10 +307,18 @@ def main(argv: list[str] | None = None) -> None:
         _inspect(args.config, args.ref)
     elif args.command == "results":
         _results(args.config)
+    elif args.command == "pin":
+        _lifecycle(args.config, args.ref, "pin")
+    elif args.command == "unpin":
+        _lifecycle(args.config, args.ref, "unpin")
+    elif args.command == "extend":
+        _lifecycle(args.config, args.ref, "extend", args.ttl_seconds)
     elif args.command == "stats":
         _stats(args.config)
     elif args.command == "clean":
         _clean(args.config)
+    elif args.command == "doctor":
+        _doctor(args.config)
 
 
 if __name__ == "__main__":

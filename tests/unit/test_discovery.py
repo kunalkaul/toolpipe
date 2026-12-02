@@ -6,7 +6,6 @@ import pytest
 
 from toolpipe import discovery
 from toolpipe.config import merge_server_maps, servers_from_discovered
-from toolpipe.errors import ConfigurationError
 from toolpipe.models import ServerConfig
 
 
@@ -124,15 +123,16 @@ def test_jsonc_comments_stripped():
     assert entries[0].url == "https://h/mcp"
 
 
-def test_env_substitution_strict_vs_lenient(monkeypatch):
+def test_discovered_env_is_preserved_unresolved(monkeypatch):
     from toolpipe.discovery import DiscoveredServer
 
     entries = [DiscoveredServer(name="s", command="c", env={"T": "${TP_MISSING_XYZ}"})]
-    with pytest.raises(ConfigurationError):
-        servers_from_discovered(entries, strict=True)
+    # Discovery never resolves or requires the variable; approval does.
+    servers = servers_from_discovered(entries, strict=True)
+    assert servers["s"].env == {"T": "${TP_MISSING_XYZ}"}
     monkeypatch.setenv("TP_MISSING_XYZ", "v")
     servers = servers_from_discovered(entries, strict=True)
-    assert servers["s"].env == {"T": "v"}
+    assert servers["s"].env == {"T": "${TP_MISSING_XYZ}"}
 
 
 def test_lenient_mode_skips_bad_entries():

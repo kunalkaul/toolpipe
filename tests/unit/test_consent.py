@@ -1,6 +1,8 @@
 """Consent scope file tests."""
 
 import json
+import os
+import stat
 
 import pytest
 
@@ -111,3 +113,50 @@ def test_revoke_drops_server_policies(tmp_path):
     assert store.revoke("db") is True
     assert store.effective_policy("db", "big") == "auto"
     assert store.effective_policy("other", None) == "never"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_scope_file_and_parent_are_private(tmp_path):
+    store = ConsentStore(tmp_path / ".toolpipe")
+    store.grant(_cfg("db"), "workspace")
+    path = workspace_scope_path(tmp_path / ".toolpipe")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_scope_file_preserves_env_placeholders(tmp_path):
+    store = ConsentStore(tmp_path / ".toolpipe")
+    store.grant(_cfg("db", env={"TOKEN": "${TP_TOKEN}"}), "workspace")
+    path = workspace_scope_path(tmp_path / ".toolpipe")
+    data = json.loads(path.read_text())
+    assert data["servers"]["db"]["env"] == {"TOKEN": "${TP_TOKEN}"}
+    reloaded = ConsentStore(tmp_path / ".toolpipe")
+    persisted = reloaded.persisted_entry("db")
+    assert persisted is not None and persisted.env == {"TOKEN": "${TP_TOKEN}"}
+
+
+def test_scope_round_trip_preserves_placeholders(tmp_path):
+    store = ConsentStore(tmp_path / ".toolpipe")
+    store.grant(_cfg("db", env={"TOKEN": "${TP_TOKEN}"}), "workspace")
+    store.set_policy("db", "never", "workspace")
+    data = json.loads(workspace_scope_path(tmp_path / ".toolpipe").read_text())
+    assert data["servers"]["db"]["env"] == {"TOKEN": "${TP_TOKEN}"}
+
+
+def test_failed_scope_save_leaves_previous_file_valid(tmp_path, monkeypatch):
+    store = ConsentStore(tmp_path / ".toolpipe")
+    store.grant(_cfg("old"), "workspace")
+    path = workspace_scope_path(tmp_path / ".toolpipe")
+    before = path.read_text()
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("toolpipe.server.consent.atomic.write_text_atomic", boom)
+    with pytest.raises(OSError, match="disk full"):
+        store.grant(_cfg("new"), "workspace")
+
+    assert path.read_text() == before
+    reloaded = ConsentStore(tmp_path / ".toolpipe")
+    assert reloaded.persisted_entry("old") is not None
+    assert reloaded.persisted_entry("new") is None

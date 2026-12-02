@@ -87,7 +87,8 @@ def register(mcp: FastMCP, registry: ServerRegistry, consent: ConsentStore, dyna
         tags={CONTROL_TAG},
         description=(
             "Manually register a server discovery cannot see, then approve it. "
-            "Provide command/args/env or url, plus a scope."
+            "Provide command/args/env or url, plus a scope. Optional "
+            "timeout_seconds / init_timeout_seconds must be positive numbers."
         ),
     )
     @translate_errors
@@ -98,10 +99,21 @@ def register(mcp: FastMCP, registry: ServerRegistry, consent: ConsentStore, dyna
         args: list[str] | None = None,
         url: str | None = None,
         env: dict[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        init_timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         if scope not in CONSENT_SCOPES:
             raise InvalidPipeTargetError(f"Scope must be one of {list(CONSENT_SCOPES)}.")
-        validate_server_spec(name, command, args, url, env, registry)
+        validate_server_spec(
+            name,
+            command,
+            args,
+            url,
+            env,
+            registry,
+            timeout_seconds=timeout_seconds,
+            init_timeout_seconds=init_timeout_seconds,
+        )
         await grant_and_mount(mcp, registry, consent, name, scope)
         return {"approved": True, "name": name, "scope": scope}
 

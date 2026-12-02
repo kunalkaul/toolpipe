@@ -1,12 +1,20 @@
 """Result store + manager tests. No MCP involved."""
 
 import json
+from datetime import timedelta
 
 import pytest
 
-from toolpipe.errors import ResultExpiredError, ResultNotFoundError, StorageLimitError
+import toolpipe.results.store as store_mod
+from toolpipe.errors import (
+    ResultExpiredError,
+    ResultNotFoundError,
+    SelectionError,
+    StorageLimitError,
+)
 from toolpipe.models import ResultSettings
 from toolpipe.results.manager import ResultManager
+from toolpipe.utils.time import parse_iso, utc_now
 
 
 def _manager(tmp_path, **overrides) -> ResultManager:
@@ -175,4 +183,96 @@ def test_preview_json_round_trip_unicode(tmp_path):
     preview = {"head": "héllo wörld ✓"}
     stored = mgr.store("héllo".encode(), "text/plain", "t", preview=preview)
     assert json.loads(mgr.get(stored.ref).preview_json or "") == preview
+    mgr.close()
+
+
+def _advance_store_clock(monkeypatch, delta: timedelta) -> None:
+    real = utc_now()
+    monkeypatch.setattr(store_mod, "utc_now", lambda: real + delta)
+
+
+def test_pin_survives_cleanup_past_expiry(tmp_path, monkeypatch):
+    mgr = _manager(tmp_path, ttl_seconds=1)
+    stored = mgr.store(b"keep", "text/plain", "t")
+    assert mgr.pin(stored.ref).pinned is True
+    _advance_store_clock(monkeypatch, timedelta(seconds=10))
+    assert mgr.cleanup_expired() == 0
+    assert mgr.get(stored.ref).pinned is True
+    assert mgr.stats()["pinned_results"] == 1
+    mgr.close()
+
+
+def test_pinned_result_survives_restart(tmp_path, monkeypatch):
+    mgr = _manager(tmp_path, ttl_seconds=1)
+    stored = mgr.store(b"keep", "text/plain", "t")
+    mgr.pin(stored.ref)
+    mgr.close()
+    _advance_store_clock(monkeypatch, timedelta(seconds=10))
+    mgr2 = _manager(tmp_path, ttl_seconds=1)
+    assert mgr2.cleanup_expired() == 0
+    assert mgr2.get(stored.ref).pinned is True
+    mgr2.close()
+
+
+def test_unpin_restarts_ttl_from_now(tmp_path, monkeypatch):
+    mgr = _manager(tmp_path, ttl_seconds=60)
+    stored = mgr.store(b"keep", "text/plain", "t")
+    mgr.pin(stored.ref)
+    _advance_store_clock(monkeypatch, timedelta(hours=1))
+    info = mgr.unpin(stored.ref)
+    assert info.pinned is False
+    assert parse_iso(info.expires_at) > utc_now() + timedelta(seconds=30)
+    mgr.close()
+
+
+def test_extend_is_bounded_and_does_not_pin(tmp_path):
+    mgr = _manager(tmp_path, ttl_seconds=60, max_ttl_seconds=100)
+    stored = mgr.store(b"keep", "text/plain", "t")
+    for bad in (0, -1, 101):
+        with pytest.raises(SelectionError, match="ttl_seconds"):
+            mgr.extend(stored.ref, bad)
+    info = mgr.extend(stored.ref, 100)
+    assert info.pinned is False
+    assert parse_iso(info.expires_at) > utc_now() + timedelta(seconds=90)
+    mgr.close()
+
+
+def test_extend_keeps_existing_pin(tmp_path):
+    mgr = _manager(tmp_path, ttl_seconds=60)
+    stored = mgr.store(b"keep", "text/plain", "t")
+    mgr.pin(stored.ref)
+    assert mgr.extend(stored.ref, 120).pinned is True
+    mgr.close()
+
+
+def test_release_deletes_pinned_result(tmp_path):
+    mgr = _manager(tmp_path)
+    stored = mgr.store(b"keep", "text/plain", "t")
+    mgr.pin(stored.ref)
+    assert mgr.release(stored.ref) is True
+    with pytest.raises(ResultNotFoundError):
+        mgr.get(stored.ref)
+    assert mgr.stats()["pinned_results"] == 0
+    mgr.close()
+
+
+def test_pinned_duplicate_blob_survives_until_final_release(tmp_path):
+    mgr = _manager(tmp_path)
+    a = mgr.store(b"shared", "text/plain", "t")
+    b = mgr.store(b"shared", "text/plain", "t")
+    mgr.pin(a.ref)
+    mgr.release(b.ref)
+    assert mgr.get(a.ref).size_bytes == 6  # blob kept by the pinned reference
+    mgr.release(a.ref)
+    with pytest.raises(ResultNotFoundError):
+        mgr.get(a.ref)
+    mgr.close()
+
+
+def test_pin_expired_result_fails(tmp_path, monkeypatch):
+    mgr = _manager(tmp_path, ttl_seconds=1)
+    stored = mgr.store(b"gone", "text/plain", "t")
+    _advance_store_clock(monkeypatch, timedelta(seconds=10))
+    with pytest.raises((ResultExpiredError, ResultNotFoundError)):
+        mgr.pin(stored.ref)
     mgr.close()

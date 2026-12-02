@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from fastmcp import FastMCP
 
-from toolpipe.config import load_config, resolve_env_vars
+from toolpipe.config import load_config, resolve_server_config
 from toolpipe.constants import INSTRUCTIONS
 from toolpipe.errors import ConfigurationError
 from toolpipe.models import ServerConfig, ToolPipeConfig
@@ -45,19 +45,16 @@ async def create_app(
     mcp = FastMCP(name=config.name, instructions=INSTRUCTIONS)
     registry = ServerRegistry()
     for server in config.servers.values():
-        registry.register(server)
+        try:
+            registry.register(resolve_server_config(server))
+        except ConfigurationError as e:
+            raise ConfigurationError(f"Server '{server.name}': {e}") from e
     consent = ConsentStore(config.results.storage_dir)
     # Persisted approvals become approved servers (env resolved now;
     # unresolvable entries stay pending with a warning).
     for name, cfg in {**consent.always_entries(), **consent.workspace_entries()}.items():
         try:
-            resolved = ServerConfig(
-                name=cfg.name,
-                command=cfg.command,
-                args=list(cfg.args),
-                url=cfg.url,
-                env=resolve_env_vars(cfg.env),
-            )
+            resolved = resolve_server_config(cfg)
         except ConfigurationError as e:
             logger.warning("persisted server '%s' skipped: %s", name, e)
             if not registry.is_known(name):
@@ -101,6 +98,8 @@ async def create_app(
             consume_one_shot=_consume_one_shot,
             map_updater=registry.update_map_from_tools,
             policy_of=_policy_of,
+            server_of=registry.match_server,
+            timeouts=registry,
         )
     )
     dispatcher = ToolDispatcher(mcp)

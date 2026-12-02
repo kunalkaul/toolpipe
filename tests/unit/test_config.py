@@ -80,3 +80,18 @@ def test_negative_and_mistyped_settings_rejected(tmp_path):
     cfg_file.write_text("[servers.x]\ncommand = 123\n")
     with pytest.raises(ConfigurationError, match="must be a string"):
         load_config(cfg_file)
+
+
+def test_max_ttl_default_and_validation(tmp_path):
+    cfg_file = tmp_path / "toolpipe.toml"
+    cfg_file.write_text("[results]\nttl_seconds = 3600\n")
+    cfg = load_config(cfg_file)
+    assert cfg.results.max_ttl_seconds == 604800
+
+    cfg_file.write_text("[results]\nttl_seconds = 10\nmax_ttl_seconds = 5\n")
+    with pytest.raises(ConfigurationError, match="max_ttl_seconds"):
+        load_config(cfg_file)
+
+    cfg_file.write_text("[results]\nmax_ttl_seconds = -1\n")
+    with pytest.raises(ConfigurationError, match=">= 0"):
+        load_config(cfg_file)

@@ -14,6 +14,7 @@ class ResultSettings:
     max_result_bytes: int = 104857600
     max_store_bytes: int = 1073741824
     ttl_seconds: int = 3600
+    max_ttl_seconds: int = 604800
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,10 @@ class ServerConfig:
     args: list[str] = field(default_factory=list)
     url: str | None = None
     env: dict[str, str] = field(default_factory=dict)
+    # None preserves FastMCP's default timeouts. Explicit values must be
+    # positive and finite (see config.validate_timeout).
+    timeout_seconds: float | None = None
+    init_timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,8 @@ class ApprovalRecord:
     args: list[str] = field(default_factory=list)
     url: str | None = None
     env: dict[str, str] = field(default_factory=dict)
+    timeout_seconds: float | None = None
+    init_timeout_seconds: float | None = None
 
     def to_server_config(self) -> ServerConfig:
         return ServerConfig(
@@ -43,6 +50,8 @@ class ApprovalRecord:
             args=list(self.args),
             url=self.url,
             env=dict(self.env),
+            timeout_seconds=self.timeout_seconds,
+            init_timeout_seconds=self.init_timeout_seconds,
         )
 
 
@@ -71,6 +80,7 @@ class StoredResult:
     last_accessed_at: str | None
     access_count: int
     preview_json: str | None = None
+    pinned: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,6 +102,8 @@ class ResultInfo:
     created_at: str
     expires_at: str
     preview_json: str | None = None
+    source_server: str | None = None
+    pinned: bool = False
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,8 @@ removal is revoke + provider detach (tools vanish on next tools/list).
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from fastmcp import FastMCP
 from fastmcp.client import Client
@@ -18,27 +19,59 @@ from fastmcp.server.providers.proxy import ProxyProvider
 from fastmcp.server.transforms.namespace import Namespace
 from fastmcp.tools.base import Tool
 
+from toolpipe.config import resolve_server_config, validate_timeout
 from toolpipe.constants import RESERVED_NAMESPACE
 from toolpipe.errors import ConfigurationError
 from toolpipe.models import ServerConfig
+from toolpipe.server.downstream import ProxyClient
 from toolpipe.server.schema_transform import SchemaNormalizationTransform
 
 logger = logging.getLogger(__name__)
 
 
-def create_proxy(server: ServerConfig) -> FastMCP:
-    """Create a FastMCP server that proxies a single downstream server."""
-    proxy = FastMCP(f"toolpipe-{server.name}")
+def create_proxy(
+    server: ServerConfig,
+    on_init_timeout: Callable[[str], None] | None = None,
+) -> FastMCP:
+    """Create a FastMCP server that proxies a single downstream server.
+
+    ``${VAR}`` references are resolved here (at mount time), never written back
+    to the registry's raw known/persisted entry. ``on_init_timeout`` is called
+    with the server name whenever its initialization handshake times out.
+    """
+    resolved = resolve_server_config(server)
+    proxy = FastMCP(f"toolpipe-{resolved.name}")
     proxy.add_transform(SchemaNormalizationTransform())
-    if server.command is not None:
+    if resolved.command is not None:
         transport = StdioTransport(
-            command=server.command, args=list(server.args), env=dict(server.env) or None
+            command=resolved.command, args=list(resolved.args), env=dict(resolved.env) or None
         )
-    elif server.url is not None:
-        transport = StreamableHttpTransport(url=server.url)
+    elif resolved.url is not None:
+        transport = StreamableHttpTransport(url=resolved.url)
     else:  # validated in config; defensive
-        raise ConfigurationError(f"Server {server.name!r} needs 'command' or 'url'.")
-    proxy.add_provider(ProxyProvider(lambda _t=transport: Client(_t)))
+        raise ConfigurationError(f"Server {resolved.name!r} needs 'command' or 'url'.")
+    # None keeps FastMCP's defaults; explicit values bound the downstream
+    # initialization handshake and each request/read respectively.
+    # Re-validate here: FastMCP treats 0 as "disabled", so a programmatic
+    # ServerConfig must not bypass the positive-finite rule.
+    timeout = validate_timeout(
+        resolved.timeout_seconds, f"[servers.{resolved.name}].timeout_seconds"
+    )
+    init_timeout = validate_timeout(
+        resolved.init_timeout_seconds, f"[servers.{resolved.name}].init_timeout_seconds"
+    )
+    report = on_init_timeout or (lambda _name: None)
+
+    def _client(_t: Any = transport) -> Client:
+        return ProxyClient(
+            _t,
+            server=resolved.name,
+            on_init_timeout=report,
+            timeout=timeout,
+            init_timeout=init_timeout,
+        )
+
+    proxy.add_provider(ProxyProvider(_client))
     return proxy
 
 
@@ -53,6 +86,7 @@ class ServerRegistry:
         self._one_shot: set[str] = set()
         self._mounted: dict[str, object] = {}
         self._tool_owners: dict[str, str] = {}
+        self._init_timeouts: set[str] = set()
 
     @property
     def server_names(self) -> list[str]:
@@ -117,6 +151,22 @@ class ServerRegistry:
         else:
             self._known[config.name] = config
 
+    def timeouts_of(self, name: str) -> tuple[float | None, float | None]:
+        config = self.known_config(name)
+        if config is None:
+            return (None, None)
+        return (config.timeout_seconds, config.init_timeout_seconds)
+
+    def note_init_timeout(self, name: str) -> None:
+        self._init_timeouts.add(name)
+
+    def take_init_timeout(self, name: str) -> bool:
+        """Return and clear a recorded initialization timeout for ``name``."""
+        if name in self._init_timeouts:
+            self._init_timeouts.discard(name)
+            return True
+        return False
+
     def is_known(self, name: str) -> bool:
         return name in self._servers or name in self._known
 
@@ -157,7 +207,7 @@ class ServerRegistry:
     def _mount(self, root: FastMCP, server: ServerConfig) -> None:
         # Mirrors FastMCP.mount(proxy, namespace) exactly, but retains the
         # provider handle so remove_server can detach it again.
-        proxy = create_proxy(server)
+        proxy = create_proxy(server, on_init_timeout=self.note_init_timeout)
         provider = FastMCPProvider(proxy)
         namespaced = provider.wrap_transform(Namespace(server.name))
         root.add_provider(namespaced, namespace="")
