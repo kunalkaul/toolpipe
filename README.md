@@ -110,6 +110,7 @@ read_max_bytes = 16384     # max bytes per toolpipe_read_result call
 max_result_bytes = 104857600
 max_store_bytes = 1073741824
 ttl_seconds = 3600
+max_ttl_seconds = 604800   # upper bound for pin/unpin/extend TTLs
 
 [servers.producer]
 command = "uv"
@@ -118,10 +119,16 @@ args = ["run", "python", "examples/demo/producer_mcp.py"]
 [servers.analytics]
 command = "uv"
 args = ["run", "python", "examples/demo/analytics_mcp.py"]
+timeout_seconds = 120      # per-request timeout (optional)
+init_timeout_seconds = 30  # startup handshake timeout (optional)
 
 [servers.remote]
 url = "http://localhost:9001/mcp"
 ```
+
+`timeout_seconds` and `init_timeout_seconds` are optional positive finite
+numbers. Omitting them keeps FastMCP's defaults. A timeout names the server
+and tool, never the arguments; no retry is attempted.
 
 Secrets use `${VAR}` substitution and fail fast when unset:
 
@@ -133,6 +140,10 @@ args = ["-y", "@example/github-mcp"]
 [servers.github.env]
 GITHUB_TOKEN = "${GITHUB_TOKEN}"
 ```
+
+> **Literal `${...}` values are not supported in env values.** Any `${NAME}`
+> is treated as a variable reference and must exist in the environment (or in
+> a persisted scope file, where it stays unresolved until mount time).
 
 ### MCP client config (generic Claude/Cursor/Codex style)
 
@@ -179,6 +190,23 @@ secrets are never written to disk). Removing a server revokes it everywhere
 but keeps stored results. If your client cannot render approval prompts, the
 agent asks in chat and calls `toolpipe_approve_server` instead.
 
+## Result lifecycle
+
+Results expire after `ttl_seconds` by default. Pin a result that must survive
+cleanup, unpin it to restart the normal TTL, or extend it by an explicit
+bounded duration:
+
+| Tool | CLI | Behavior |
+| ---- | --- | -------- |
+| `toolpipe_pin_result` | `toolpipe pin <ref>` | Excludes the result from expiry and cleanup |
+| `toolpipe_unpin_result` | `toolpipe unpin <ref>` | Clears the pin; expiry becomes `now + ttl_seconds` |
+| `toolpipe_extend_result` | `toolpipe extend <ref> --ttl-seconds <n>` | Sets expiry to `now + n`; does not pin |
+
+Pinned results still count toward `max_store_bytes`. Storage pressure keeps
+failing loudly with `StorageLimitError` in 0.1.1; automatic LRU eviction is a
+0.2 feature. Releasing a pinned result explicitly deletes it. TTL values must
+be positive and no greater than `max_ttl_seconds`.
+
 ## Control tools
 
 | Tool | Purpose |
@@ -187,6 +215,9 @@ agent asks in chat and calls `toolpipe_approve_server` instead.
 | `toolpipe_read_result` | Bounded byte-slice reads (diagnostic; prefer select for JSON) |
 | `toolpipe_select_result` | JMESPath selection, e.g. `customers[].revenue` (small→inline, large→new ref) |
 | `toolpipe_search_result` | Substring/regex search; line matches for text, leaf paths for JSON |
+| `toolpipe_pin_result` | Exclude a result from expiry and cleanup |
+| `toolpipe_unpin_result` | Clear the pin and restart the normal TTL |
+| `toolpipe_extend_result` | Extend expiry by a bounded TTL |
 | `toolpipe_release_result` | Drop a stored result immediately |
 | `toolpipe_pipe_result` | Pipe mapped data directly into a downstream tool |
 | `toolpipe_pending_servers` | Discovered servers waiting for approval |
@@ -207,12 +238,47 @@ toolpipe serve --import-mcp-json mcp.json --import-codex-toml config.toml
 toolpipe serve --no-discover --no-dynamic-servers
 toolpipe inspect res_abc123 --config toolpipe.toml
 toolpipe results --config toolpipe.toml
+toolpipe pin res_abc123 --config toolpipe.toml
+toolpipe unpin res_abc123 --config toolpipe.toml
+toolpipe extend res_abc123 --ttl-seconds 3600 --config toolpipe.toml
 toolpipe stats --config toolpipe.toml     # includes "estimated bytes avoided"
 toolpipe clean --config toolpipe.toml     # expired results only
+toolpipe doctor --config toolpipe.toml    # read-only integrity checks
 ```
 
 Logs go to stderr (stdout is the MCP protocol channel). Payloads and secrets
 are never logged.
+
+### Metrics
+
+`toolpipe stats` (and `manager.stats()`) exposes both cumulative counters and
+current-state gauges:
+
+- **Cumulative:** `proxied_tool_calls`, `virtualized_results`,
+  `virtualized_bytes`, `reference_response_bytes`, `released_results`,
+  `expired_results`, `selected_results`, `unsupported_results`,
+  `virtualization_failures`, `downstream_errors`, `downstream_timeouts`,
+  `cleanup_runs`, `cleanup_failures`, `cleaned_results`.
+- **Current state:** `stored_results`, `pinned_results`,
+  `current_storage_bytes`.
+
+Counters never contain payloads, arguments, secrets, or reference tokens.
+
+### Diagnostics
+
+`toolpipe doctor --config toolpipe.toml` is read-only. It checks database
+accessibility, schema version, SQLite `quick_check`, missing blobs, dangling
+result rows, refcount mismatches, orphaned blob files, and scope-file
+permissions. It exits non-zero when any problem is found and never repairs,
+migrates, or cleans anything.
+
+### Migration and downgrade
+
+A 0.1.0 database is migrated automatically on first open (schema v1 → v2).
+Migrations are transactional and idempotent and never delete results. A
+database written by a newer ToolPipe is refused with a clear
+`ConfigurationError`; downgrading requires restoring a backup or using a
+matching release.
 
 ## Demo
 
@@ -242,8 +308,12 @@ returns the stats without the array crossing context.
 - Scope files keep `${VAR}` references unresolved; listings redact env values.
 - `never` policy disables virtualization only — a context-bloat footgun, not a data leak.
 - All size/TTL limits enforced; `stdout` carries protocol output only.
+- `toolpipe doctor` opens the database read-only and never writes, repairs, or migrates.
+- Pinned results still count toward the storage quota; pressure is never resolved by silently deleting them.
 
 ## Development
+
+Linux and macOS are supported; Windows is not tested.
 
 ```bash
 uv sync
@@ -253,5 +323,7 @@ uv run ruff format --check .
 uv run pyright
 uv build
 ```
+
+CI runs the full gate on Python 3.11, 3.12, and 3.13 across Linux and macOS.
 
 See `CHANGELOG.md` for release history.

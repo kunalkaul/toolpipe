@@ -72,7 +72,10 @@ class ResultManager:
         )
 
     def inspect(self, ref: str) -> ResultInfo:
-        stored = self._store.get(ref)
+        return self._info(self._store.get(ref))
+
+    @staticmethod
+    def _info(stored: StoredResult) -> ResultInfo:
         return ResultInfo(
             ref=stored.ref,
             content_type=stored.content_type,
@@ -81,7 +84,22 @@ class ResultManager:
             created_at=stored.created_at,
             expires_at=stored.expires_at,
             preview_json=stored.preview_json,
+            source_server=stored.source_server,
+            pinned=stored.pinned,
         )
+
+    def pin(self, ref: str) -> ResultInfo:
+        return self._info(self._store.pin(ref))
+
+    def unpin(self, ref: str) -> ResultInfo:
+        return self._info(self._store.unpin(ref))
+
+    def extend(self, ref: str, ttl_seconds: int) -> ResultInfo:
+        if ttl_seconds <= 0:
+            raise SelectionError("ttl_seconds must be > 0.")
+        if ttl_seconds > self._settings.max_ttl_seconds:
+            raise SelectionError(f"ttl_seconds must be <= {self._settings.max_ttl_seconds}.")
+        return self._info(self._store.extend(ref, ttl_seconds))
 
     def payload_text(self, ref: str) -> tuple[StoredResult, str]:
         """Return (row, full UTF-8 payload) with a single access bump."""
@@ -136,15 +154,22 @@ class ResultManager:
         raise SelectionError(f"Cannot search content type: {stored.content_type}.")
 
     def cleanup_expired(self) -> int:
-        count = self._store.cleanup_expired()
-        if count:
-            self._store.incr_counter("expired_results", count)
-        return count
+        """Remove expired, unpinned results. Counts runs and failures; removals
+        are counted inside the store so store-time cleanup is included too."""
+        self._store.incr_counter("cleanup_runs")
+        try:
+            return self._store.cleanup_expired()
+        except Exception:
+            self._store.incr_counter("cleanup_failures")
+            raise
 
     def list_results(self) -> list[StoredResult]:
         return self._store.list_all()
 
     def stats(self) -> dict:
+        """Operational metrics. Counters are cumulative since the store was created;
+        gauges (stored_results, pinned_results, current_storage_bytes) are current state.
+        Payloads, arguments, secrets, and reference tokens never appear here."""
         virtualized_bytes = self._store.get_counter("virtualized_bytes")
         reference_bytes = self._store.get_counter("reference_response_bytes")
         return {
@@ -153,11 +178,19 @@ class ResultManager:
             "virtualized_bytes": virtualized_bytes,
             "reference_response_bytes": reference_bytes,
             "estimated_bytes_avoided": virtualized_bytes - reference_bytes,
+            "unsupported_results": self._store.get_counter("unsupported_results"),
+            "virtualization_failures": self._store.get_counter("virtualization_failures"),
+            "downstream_errors": self._store.get_counter("downstream_errors"),
+            "downstream_timeouts": self._store.get_counter("downstream_timeouts"),
             "pipe_calls": self._store.get_counter("pipe_calls"),
             "stored_results": self._store.active_count(),
+            "pinned_results": self._store.pinned_count(),
             "current_storage_bytes": self._store.store_size_bytes(),
             "released_results": self._store.get_counter("released_results"),
             "expired_results": self._store.get_counter("expired_results"),
+            "cleaned_results": self._store.get_counter("cleaned_results"),
+            "cleanup_runs": self._store.get_counter("cleanup_runs"),
+            "cleanup_failures": self._store.get_counter("cleanup_failures"),
             "selected_results": self._store.get_counter("selected_results"),
         }
 

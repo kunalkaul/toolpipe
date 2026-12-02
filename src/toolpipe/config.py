@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import tomllib
@@ -33,6 +34,35 @@ def _substitute_env(value: str) -> str:
 def resolve_env_vars(env: dict[str, str]) -> dict[str, str]:
     """Resolve ${VAR} references now (fail fast on missing variables)."""
     return {k: _substitute_env(v) for k, v in env.items()}
+
+
+def validate_timeout(value: object, label: str) -> float | None:
+    """Return a validated timeout in seconds, or None when unset.
+
+    Accepts only positive, finite numbers (ints or floats; bools are rejected).
+    ``label`` names the setting in error messages, e.g. ``[servers.x].timeout_seconds``.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ConfigurationError(f"{label} must be a positive number of seconds.")
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise ConfigurationError(f"{label} must be a positive, finite number of seconds.")
+    return number
+
+
+def resolve_server_config(config: ServerConfig) -> ServerConfig:
+    """Return a runtime copy with ``${VAR}`` env references resolved."""
+    return ServerConfig(
+        name=config.name,
+        command=config.command,
+        args=list(config.args),
+        url=config.url,
+        env=resolve_env_vars(config.env),
+        timeout_seconds=config.timeout_seconds,
+        init_timeout_seconds=config.init_timeout_seconds,
+    )
 
 
 def _substitute_deep(value: object) -> object:
@@ -82,9 +112,12 @@ def load_config(path: str | Path) -> ToolPipeConfig:
         "max_result_bytes",
         "max_store_bytes",
         "ttl_seconds",
+        "max_ttl_seconds",
     ):
         if getattr(results, field) < 0:
             raise ConfigurationError(f"[results].{field} must be >= 0.")
+    if results.ttl_seconds > results.max_ttl_seconds:
+        raise ConfigurationError("[results].ttl_seconds must be <= [results].max_ttl_seconds.")
     if not results.storage_dir:
         raise ConfigurationError("[results].storage_dir must be a non-empty string.")
 
@@ -115,8 +148,20 @@ def load_config(path: str | Path) -> ToolPipeConfig:
             isinstance(k, str) and isinstance(v, str) for k, v in env.items()
         ):
             raise ConfigurationError(f"[servers.{server_name}.env] must be string key/values.")
+        timeout_seconds = validate_timeout(
+            spec.get("timeout_seconds"), f"[servers.{server_name}].timeout_seconds"
+        )
+        init_timeout_seconds = validate_timeout(
+            spec.get("init_timeout_seconds"), f"[servers.{server_name}].init_timeout_seconds"
+        )
         servers[server_name] = ServerConfig(
-            name=server_name, command=command, args=args, url=url, env=dict(env)
+            name=server_name,
+            command=command,
+            args=args,
+            url=url,
+            env=dict(env),
+            timeout_seconds=timeout_seconds,
+            init_timeout_seconds=init_timeout_seconds,
         )
 
     return ToolPipeConfig(name=name, results=results, servers=servers)
@@ -127,18 +172,13 @@ def servers_from_discovered(
 ) -> dict[str, ServerConfig]:
     """Convert discovery entries to ServerConfigs.
 
-    Applies ${VAR} substitution. Strict mode (explicit --import-*) raises on
-    bad entries; auto-discovery skips them with a warning instead.
+    Environment values are preserved verbatim (``${VAR}`` stays unresolved) so
+    persisted approvals never contain resolved secrets; resolution happens at
+    approval/mount time. Strict mode raises on malformed entries, while
+    auto-discovery skips them with a warning instead.
     """
     servers: dict[str, ServerConfig] = {}
     for entry in entries:
-        try:
-            env = {k: _substitute_env(v) for k, v in entry.env.items()}
-        except ConfigurationError as e:
-            if strict:
-                raise
-            logger.warning("%s skipped server '%s': %s", source_label, entry.name, e)
-            continue
         if entry.command is None and entry.url is None:
             err = ConfigurationError(f"Server '{entry.name}' needs 'command' or 'url'.")
             if strict:
@@ -150,7 +190,7 @@ def servers_from_discovered(
             command=entry.command,
             args=list(entry.args),
             url=entry.url,
-            env=env,
+            env=dict(entry.env),
         )
     return servers
 

@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from toolpipe.config import validate_timeout
 from toolpipe.errors import ConfigurationError
 from toolpipe.models import CONSENT_SCOPES, POLICY_MODES, ApprovalRecord, ServerConfig
+from toolpipe.utils import atomic
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +72,14 @@ def load_scope_file(path: Path) -> ScopeData:
         if (command is None) == (url is None):
             logger.warning("consent file %s: skipping bad entry %r", path, name)
             continue
+        try:
+            timeout = validate_timeout(spec.get("timeout_seconds"), f"{name}.timeout_seconds")
+            init_timeout = validate_timeout(
+                spec.get("init_timeout_seconds"), f"{name}.init_timeout_seconds"
+            )
+        except ConfigurationError as e:
+            logger.warning("consent file %s: skipping bad entry %r: %s", path, name, e)
+            continue
         if (
             (command is not None and not isinstance(command, str))
             or (url is not None and not isinstance(url, str))
@@ -80,7 +91,13 @@ def load_scope_file(path: Path) -> ScopeData:
             logger.warning("consent file %s: skipping bad entry %r", path, name)
             continue
         out.servers[name] = ServerConfig(
-            name=name, command=command, args=list(args), url=url, env=dict(env)
+            name=name,
+            command=command,
+            args=list(args),
+            url=url,
+            env=dict(env),
+            timeout_seconds=timeout,
+            init_timeout_seconds=init_timeout,
         )
     policies = data.get("policies", {})
     if not isinstance(policies, dict):
@@ -94,8 +111,19 @@ def load_scope_file(path: Path) -> ScopeData:
     return out
 
 
+def _ensure_private_dir(path: Path) -> None:
+    """Create the scope directory and tighten it to 0700 on POSIX."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(path, 0o700)
+    except OSError as e:
+        logger.warning("could not restrict permissions on %s: %s", path, e)
+
+
 def save_scope_file(path: Path, data: ScopeData) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(path.parent)
     payload = {
         "servers": {
             name: {
@@ -103,14 +131,14 @@ def save_scope_file(path: Path, data: ScopeData) -> None:
                 "args": list(cfg.args),
                 "url": cfg.url,
                 "env": dict(cfg.env),
+                "timeout_seconds": cfg.timeout_seconds,
+                "init_timeout_seconds": cfg.init_timeout_seconds,
             }
             for name, cfg in sorted(data.servers.items())
         },
         "policies": {target: mode for target, mode in sorted(data.policies.items())},
     }
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2))
-    tmp.replace(path)
+    atomic.write_text_atomic(path, json.dumps(payload, indent=2) + "\n")
 
 
 class ConsentStore:
@@ -144,6 +172,8 @@ class ConsentStore:
             args=list(config.args),
             url=config.url,
             env=dict(config.env),
+            timeout_seconds=config.timeout_seconds,
+            init_timeout_seconds=config.init_timeout_seconds,
         )
 
     def is_granted(self, name: str) -> bool:

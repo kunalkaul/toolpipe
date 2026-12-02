@@ -158,6 +158,7 @@ def test_reference_envelope_shape(tmp_path):
                 "content_type": "application/json",
                 "size_bytes": 7,
                 "source_tool": "some_tool",
+                "source_server": None,
                 "expires_at": stored.expires_at,
                 "preview": {"type": "object"},
             }

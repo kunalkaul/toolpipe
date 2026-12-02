@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from fastmcp import FastMCP
 
 from toolpipe.constants import CONTROL_TAG
 from toolpipe.results.manager import ResultManager
-from toolpipe.tools._common import translate_errors
+from toolpipe.tools._common import result_info_payload, translate_errors
 
 
 def register(mcp: FastMCP, manager: ResultManager) -> None:
@@ -20,13 +19,4 @@ def register(mcp: FastMCP, manager: ResultManager) -> None:
     )
     @translate_errors
     async def toolpipe_inspect_result(ref: str) -> dict[str, Any]:
-        info = manager.inspect(ref)
-        return {
-            "ref": info.ref,
-            "content_type": info.content_type,
-            "size_bytes": info.size_bytes,
-            "source_tool": info.source_tool,
-            "created_at": info.created_at,
-            "expires_at": info.expires_at,
-            "preview": json.loads(info.preview_json) if info.preview_json else None,
-        }
+        return result_info_payload(manager.inspect(ref))

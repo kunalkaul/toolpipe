@@ -17,6 +17,7 @@ from toolpipe.models import ResultSettings, StoredResult
 from toolpipe.results import codec
 from toolpipe.results.manager import ResultManager
 from toolpipe.results.preview import build_preview
+from toolpipe.server.downstream import DownstreamTimeoutSource, is_call_timeout, timeout_message
 from toolpipe.utils.sizes import format_bytes
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ def build_reference_tool_result(stored: StoredResult, preview: dict | None) -> T
             "content_type": stored.content_type,
             "size_bytes": stored.size_bytes,
             "source_tool": stored.source_tool,
+            "source_server": stored.source_server,
             "expires_at": stored.expires_at,
             "preview": preview if preview is not None else {},
         }
@@ -59,6 +61,8 @@ class ResultVirtualizationMiddleware(Middleware):
         consume_one_shot: Callable[[str], Awaitable[bool]] | None = None,
         map_updater: Callable[[Sequence[Tool]], None] | None = None,
         policy_of: Callable[[str], str] | None = None,
+        server_of: Callable[[str], str | None] | None = None,
+        timeouts: DownstreamTimeoutSource | None = None,
     ) -> None:
         self._manager = manager
         self._settings = settings
@@ -69,6 +73,8 @@ class ResultVirtualizationMiddleware(Middleware):
         self._consume_one_shot = consume_one_shot
         self._map_updater = map_updater
         self._policy_of = policy_of
+        self._server_of = server_of
+        self._timeouts = timeouts
 
     async def on_list_tools(
         self,
@@ -85,25 +91,82 @@ class ResultVirtualizationMiddleware(Middleware):
         return tools
 
     async def _consume_if_one_shot(self, tool_name: str) -> None:
-        """Consume a one-shot consent grant after a successful call."""
-        if self._owner_of is None or self._consume_one_shot is None:
+        """Consume a one-shot consent grant once the downstream call has begun."""
+        if self._consume_one_shot is None:
             return
-        owner = self._owner_of(tool_name)
+        owner = self._server_for(tool_name)
         if owner is not None:
             await self._consume_one_shot(owner)
+
+    def _server_for(self, tool_name: str) -> str | None:
+        """Owning server: the exposed-tool map first, then longest-prefix match."""
+        if self._owner_of is not None:
+            owner = self._owner_of(tool_name)
+            if owner is not None:
+                return owner
+        if self._server_of is not None:
+            return self._server_of(tool_name)
+        return None
+
+    async def _classify_failure(
+        self, tool_name: str, virtualizable: bool, exc: Exception
+    ) -> ToolError | None:
+        """Count a failed downstream call; return a timeout error, or None to re-raise.
+
+        Each failed call is counted once here. Initialization timeouts consume
+        nothing (the call was never forwarded). Call timeouts consume a one-shot
+        grant because the downstream call did begin. Other errors keep their
+        original exception and consume nothing.
+        """
+        server = self._server_for(tool_name)
+        if (
+            self._timeouts is not None
+            and server is not None
+            and self._timeouts.take_init_timeout(server)
+        ):
+            _, init_seconds = self._timeouts.timeouts_of(server)
+            self._manager.incr_counter("downstream_timeouts")
+            return ToolError(timeout_message(server, tool_name, "init", init_seconds))
+        # Gate on the prefix-resolved server, not the exposed-tool map: a call can
+        # arrive before any listing populated the map, and only downstream
+        # servers can time out.
+        if server is not None and is_call_timeout(exc):
+            call_seconds = (
+                self._timeouts.timeouts_of(server)[0] if self._timeouts is not None else None
+            )
+            self._manager.incr_counter("downstream_timeouts")
+            await self._consume_if_one_shot(tool_name)
+            return ToolError(timeout_message(server or "unknown", tool_name, "call", call_seconds))
+        if virtualizable:
+            self._manager.incr_counter("downstream_errors")
+        return None
 
     async def on_call_tool(
         self,
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
-        result = await call_next(context)
         tool_name: str = context.message.name
+        virtualizable = self._is_virtualizable(tool_name)
+        server = self._server_for(tool_name)
+        if self._timeouts is not None and server is not None:
+            # Drop stale init-timeout flags from earlier listings so they cannot
+            # be misreported against this call.
+            self._timeouts.take_init_timeout(server)
+        if virtualizable:
+            self._manager.incr_counter("proxied_tool_calls")
+        try:
+            result = await call_next(context)
+        except Exception as exc:
+            timeout_error = await self._classify_failure(tool_name, virtualizable, exc)
+            if timeout_error is None:
+                raise
+            raise timeout_error from exc
 
-        if not self._is_virtualizable(tool_name):
+        if not virtualizable:
             return result
-        self._manager.incr_counter("proxied_tool_calls")
         if result.is_error:
+            self._manager.incr_counter("downstream_errors")
             return result
 
         mode = self._policy_of(tool_name) if self._policy_of is not None else "auto"
@@ -121,6 +184,11 @@ class ResultVirtualizationMiddleware(Middleware):
             return result
 
         assert normalized.content_type is not None
+        # Provenance: the exposed-tool map is authoritative; fall back to the
+        # registry's longest-prefix match for tools never listed yet.
+        source_server = self._owner_of(tool_name) if self._owner_of is not None else None
+        if source_server is None and self._server_of is not None:
+            source_server = self._server_of(tool_name)
         try:
             preview = build_preview(
                 normalized.preview_source,
@@ -131,15 +199,18 @@ class ResultVirtualizationMiddleware(Middleware):
                 payload=normalized.payload,
                 content_type=normalized.content_type,
                 source_tool=tool_name,
+                source_server=source_server,
                 preview=preview,
             )
         except StorageLimitError as e:
             # Fail loudly: silently returning the oversized payload would dump
             # it into LLM context — the exact case virtualization exists to
             # prevent. Never return a dangling reference either.
+            self._manager.incr_counter("virtualization_failures")
             logger.warning("virtualization rejected tool=%s: %s", tool_name, e)
             raise ToolError(str(e)) from e
         except ToolPipeError as e:
+            self._manager.incr_counter("virtualization_failures")
             logger.warning("virtualization skipped tool=%s: %s", tool_name, e)
             return result
 

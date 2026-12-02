@@ -11,11 +11,14 @@ import json
 import secrets
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from toolpipe.constants import REF_PREFIX
 from toolpipe.errors import ResultExpiredError, ResultNotFoundError, StorageLimitError
 from toolpipe.models import ResultSettings, StoredResult
+from toolpipe.results import migrations
 from toolpipe.utils import atomic
 from toolpipe.utils.time import expires_iso, now_iso, parse_iso, utc_now
 
@@ -32,7 +35,8 @@ CREATE TABLE IF NOT EXISTS results (
     expires_at TEXT NOT NULL,
     last_accessed_at TEXT,
     access_count INTEGER NOT NULL DEFAULT 0,
-    preview_json TEXT
+    preview_json TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS blobs (
     sha256 TEXT PRIMARY KEY,
@@ -45,11 +49,18 @@ CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_results_expires_at ON results(expires_at);
+CREATE INDEX IF NOT EXISTS idx_results_blob_sha256 ON results(blob_sha256);
 """
 
 
 def generate_ref() -> str:
     return REF_PREFIX + secrets.token_urlsafe(16)
+
+
+def blob_path_for(storage_dir: Path, sha256: str) -> Path:
+    """Content-addressed blob location: <storage_dir>/blobs/ab/cd/<sha256>."""
+    return storage_dir / "blobs" / sha256[:2] / sha256[2:4] / sha256
 
 
 class ResultStore:
@@ -61,12 +72,38 @@ class ResultStore:
         self._lock = threading.Lock()
         self._dir.mkdir(parents=True, exist_ok=True)
         (self._dir / "blobs").mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self._dir / "toolpipe.db", check_same_thread=False)
+        atomic.cleanup_stale_temps(self._dir)
+        # Autocommit mode: every mutating path opens an explicit BEGIN IMMEDIATE
+        # transaction so writers serialize across manager instances/connections.
+        self._db = sqlite3.connect(
+            self._dir / "toolpipe.db",
+            check_same_thread=False,
+            timeout=30.0,
+            isolation_level=None,
+        )
         self._db.row_factory = sqlite3.Row
         with self._lock:
-            self._db.executescript(_SCHEMA)
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.commit()
+            try:
+                self._db.execute("PRAGMA busy_timeout = 30000")
+                self._db.execute("PRAGMA journal_mode=WAL")
+                migrations.initialize(self._db, _SCHEMA)
+            except BaseException:
+                self._db.close()
+                raise
+
+    @contextmanager
+    def _write_txn(self) -> Iterator[None]:
+        """Serialize a mutating operation across every connection to this DB."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+            raise
+        else:
+            if self._db.in_transaction:
+                self._db.execute("COMMIT")
 
     def close(self) -> None:
         with self._lock:
@@ -75,21 +112,27 @@ class ResultStore:
     # -- paths --
 
     def _blob_path(self, sha256: str) -> Path:
-        return self._dir / "blobs" / sha256[:2] / sha256[2:4] / sha256
+        return blob_path_for(self._dir, sha256)
 
     # -- counters --
 
     def incr_counter(self, name: str, delta: int = 1) -> int:
-        with self._lock:
-            row = self._db.execute("SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
-            value = (row["value"] if row else 0) + delta
+        with self._lock, self._write_txn():
             self._db.execute(
                 "INSERT INTO counters(name, value) VALUES(?, ?) "
-                "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
-                (name, value),
+                "ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+                (name, delta),
             )
-            self._db.commit()
-            return value
+            row = self._db.execute("SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
+            return int(row["value"])
+
+    def _incr_counter_locked(self, name: str, delta: int) -> None:
+        """Bump a counter inside an open transaction (caller commits)."""
+        self._db.execute(
+            "INSERT INTO counters(name, value) VALUES(?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+            (name, delta),
+        )
 
     def get_counter(self, name: str) -> int:
         with self._lock:
@@ -113,57 +156,58 @@ class ResultStore:
                 f"{self._settings.max_result_bytes}-byte limit."
             )
         with self._lock:
-            self._cleanup_expired_locked()
-
             sha256 = hashlib.sha256(payload).hexdigest()
             blob_path = self._blob_path(sha256)
-            blob_row = self._db.execute(
-                "SELECT ref_count FROM blobs WHERE sha256 = ?", (sha256,)
-            ).fetchone()
-            # Duplicate payloads share the blob and must not count against the
-            # store quota twice.
-            if (
-                blob_row is None
-                and self._store_size_locked() + size > self._settings.max_store_bytes
-            ):
-                raise StorageLimitError(
-                    "ToolPipe storage limit reached. Release unused results or "
-                    "increase results.max_store_bytes."
-                )
-
-            # Repair a missing blob file even when the row still exists.
-            wrote_file = not blob_path.exists()
-            if wrote_file:
-                atomic.write_bytes_atomic(blob_path, payload)
+            new_blob = False
+            wrote_file = False
             try:
-                if blob_row is None:
-                    self._db.execute(
-                        "INSERT INTO blobs(sha256, path, size_bytes, ref_count, created_at)"
-                        " VALUES(?, ?, ?, 1, ?)",
-                        (sha256, str(blob_path), size, now_iso()),
+                with self._write_txn():
+                    self._cleanup_expired_locked()
+                    blob_row = self._db.execute(
+                        "SELECT ref_count FROM blobs WHERE sha256 = ?", (sha256,)
+                    ).fetchone()
+                    new_blob = blob_row is None
+                    # Duplicate payloads share the blob and must not count
+                    # against the store quota twice.
+                    if (
+                        new_blob
+                        and self._store_size_locked() + size > self._settings.max_store_bytes
+                    ):
+                        raise StorageLimitError(
+                            "ToolPipe storage limit reached. Release unused results or "
+                            "increase results.max_store_bytes."
+                        )
+
+                    # Repair a missing blob file even when the row still exists.
+                    wrote_file = not blob_path.exists()
+                    if wrote_file:
+                        atomic.write_bytes_atomic(blob_path, payload)
+                    if new_blob:
+                        self._db.execute(
+                            "INSERT INTO blobs(sha256, path, size_bytes, ref_count, created_at)"
+                            " VALUES(?, ?, ?, 1, ?)",
+                            (sha256, str(blob_path), size, now_iso()),
+                        )
+                    else:
+                        self._db.execute(
+                            "UPDATE blobs SET ref_count = ref_count + 1 WHERE sha256 = ?",
+                            (sha256,),
+                        )
+                    preview_json = json.dumps(preview) if preview is not None else None
+                    ref = self._insert_result_locked(
+                        sha256,
+                        blob_path,
+                        content_type,
+                        size,
+                        source_tool,
+                        source_server,
+                        preview_json,
                     )
-                else:
-                    self._db.execute(
-                        "UPDATE blobs SET ref_count = ref_count + 1 WHERE sha256 = ?",
-                        (sha256,),
-                    )
-                preview_json = json.dumps(preview) if preview is not None else None
-                ref = self._insert_result_locked(
-                    sha256,
-                    blob_path,
-                    content_type,
-                    size,
-                    source_tool,
-                    source_server,
-                    preview_json,
-                )
-                self._db.commit()
+                    row = self._db.execute("SELECT * FROM results WHERE ref = ?", (ref,)).fetchone()
             except BaseException:
-                self._db.rollback()
-                if blob_row is None and wrote_file:
+                if new_blob and wrote_file:
                     blob_path.unlink(missing_ok=True)
                 raise
-            row = self._db.execute("SELECT * FROM results WHERE ref = ?", (ref,)).fetchone()
             return self._row_to_stored(row)
 
     def _insert_result_locked(
@@ -212,22 +256,69 @@ class ResultStore:
             return self._get_locked(ref)
 
     def _get_locked(self, ref: str) -> StoredResult:
+        expired = False
+        with self._write_txn():
+            row = self._row_locked(ref)
+            if self._is_expired(row):
+                self._delete_locked(ref)
+                expired = True
+            else:
+                self._db.execute(
+                    "UPDATE results SET last_accessed_at = ?,"
+                    " access_count = access_count + 1 WHERE ref = ?",
+                    (now_iso(), ref),
+                )
+        if expired:
+            raise ResultExpiredError(f"Result `{ref}` was not found or has expired.")
+        return self._row_to_stored(self._row_locked(ref))
+
+    def _row_locked(self, ref: str) -> sqlite3.Row:
         row = self._db.execute("SELECT * FROM results WHERE ref = ?", (ref,)).fetchone()
         if row is None:
             raise ResultNotFoundError(f"Result `{ref}` was not found or has expired.")
-        if parse_iso(row["expires_at"]) <= utc_now():
-            self._delete_locked(ref)
-            self._db.commit()
+        return row
+
+    @staticmethod
+    def _is_expired(row: sqlite3.Row) -> bool:
+        """Pinned rows never expire."""
+        return not row["pinned"] and parse_iso(row["expires_at"]) <= utc_now()
+
+    def _mutate_locked(self, ref: str, sql: str, params: tuple) -> StoredResult:
+        """Run one lifecycle update, deleting the row first if it already expired."""
+        expired = False
+        with self._write_txn():
+            row = self._row_locked(ref)
+            if self._is_expired(row):
+                self._delete_locked(ref)
+                expired = True
+            else:
+                self._db.execute(sql, params)
+        if expired:
             raise ResultExpiredError(f"Result `{ref}` was not found or has expired.")
-        now = now_iso()
-        self._db.execute(
-            "UPDATE results SET last_accessed_at = ?, access_count = access_count + 1"
-            " WHERE ref = ?",
-            (now, ref),
-        )
-        self._db.commit()
-        row = self._db.execute("SELECT * FROM results WHERE ref = ?", (ref,)).fetchone()
-        return self._row_to_stored(row)
+        return self._row_to_stored(self._row_locked(ref))
+
+    def pin(self, ref: str) -> StoredResult:
+        """Mark a result as pinned so cleanup and expiry skip it."""
+        with self._lock:
+            return self._mutate_locked(ref, "UPDATE results SET pinned = 1 WHERE ref = ?", (ref,))
+
+    def unpin(self, ref: str) -> StoredResult:
+        """Clear the pin and restart the standard TTL from now."""
+        with self._lock:
+            return self._mutate_locked(
+                ref,
+                "UPDATE results SET pinned = 0, expires_at = ? WHERE ref = ?",
+                (expires_iso(self._settings.ttl_seconds), ref),
+            )
+
+    def extend(self, ref: str, ttl_seconds: int) -> StoredResult:
+        """Move the expiry to now + ttl_seconds without changing the pin."""
+        with self._lock:
+            return self._mutate_locked(
+                ref,
+                "UPDATE results SET expires_at = ? WHERE ref = ?",
+                (expires_iso(ttl_seconds), ref),
+            )
 
     def read_bytes(self, ref: str) -> bytes:
         return self.read_bytes_for(self.get(ref))
@@ -242,12 +333,9 @@ class ResultStore:
             ) from None
 
     def release(self, ref: str) -> bool:
-        with self._lock:
-            row = self._db.execute("SELECT * FROM results WHERE ref = ?", (ref,)).fetchone()
-            if row is None:
-                raise ResultNotFoundError(f"Result `{ref}` was not found or has expired.")
+        with self._lock, self._write_txn():
+            self._row_locked(ref)
             self._delete_locked(ref)
-            self._db.commit()
             return True
 
     def _delete_locked(self, ref: str) -> None:
@@ -272,19 +360,22 @@ class ResultStore:
     # -- cleanup / accounting --
 
     def cleanup_expired(self) -> int:
-        with self._lock:
-            return self._cleanup_expired_locked(commit=True)
+        with self._lock, self._write_txn():
+            return self._cleanup_expired_locked()
 
-    def _cleanup_expired_locked(self, commit: bool = False) -> int:
-        rows = self._db.execute("SELECT ref, expires_at FROM results").fetchall()
+    def _cleanup_expired_locked(self) -> int:
+        rows = self._db.execute("SELECT ref, expires_at FROM results WHERE pinned = 0").fetchall()
         now = utc_now()
         count = 0
         for row in rows:
             if parse_iso(row["expires_at"]) <= now:
                 self._delete_locked(row["ref"])
                 count += 1
-        if commit or count:
-            self._db.commit()
+        if count:
+            # Both names are cumulative: `expired_results` is the v0.1.0 counter,
+            # `cleaned_results` is the v0.1.1 name for the same removals.
+            self._incr_counter_locked("expired_results", count)
+            self._incr_counter_locked("cleaned_results", count)
         return count
 
     def _store_size_locked(self) -> int:
@@ -298,6 +389,11 @@ class ResultStore:
     def active_count(self) -> int:
         with self._lock:
             row = self._db.execute("SELECT COUNT(*) AS n FROM results").fetchone()
+            return row["n"]
+
+    def pinned_count(self) -> int:
+        with self._lock:
+            row = self._db.execute("SELECT COUNT(*) AS n FROM results WHERE pinned = 1").fetchone()
             return row["n"]
 
     def list_all(self) -> list[StoredResult]:
@@ -321,4 +417,5 @@ class ResultStore:
             last_accessed_at=row["last_accessed_at"],
             access_count=row["access_count"],
             preview_json=row["preview_json"],
+            pinned=bool(row["pinned"]),
         )

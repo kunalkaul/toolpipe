@@ -23,11 +23,13 @@ storage_dir = "{tmp_path / ".toolpipe"}"
     return str(cfg)
 
 
-def _seed(tmp_path) -> str:
+def _seed(tmp_path, source_server: str | None = None) -> str:
     settings = ResultSettings(storage_dir=str(tmp_path / ".toolpipe"))
     manager = ResultManager.from_storage_dir(settings.storage_dir, settings)
     try:
-        stored = manager.store(b'{"a": 1}', "application/json", "db_query")
+        stored = manager.store(
+            b'{"a": 1}', "application/json", "db_query", source_server=source_server
+        )
         manager.incr_counter("proxied_tool_calls")
         manager.incr_counter("reference_response_bytes", 100)
         return stored.ref
@@ -47,12 +49,13 @@ def test_serve_parser_defaults():
 
 def test_inspect_json_output(tmp_path, capsys):
     cfg = _config(tmp_path)
-    ref = _seed(tmp_path)
+    ref = _seed(tmp_path, source_server="echo_a")
     main(["inspect", ref, "--config", cfg])
     out = json.loads(capsys.readouterr().out)
     assert out["ref"] == ref
     assert out["content_type"] == "application/json"
     assert out["source_tool"] == "db_query"
+    assert out["source_server"] == "echo_a"
 
 
 def test_inspect_missing_ref_exits_nonzero(tmp_path, capsys):
@@ -64,10 +67,11 @@ def test_inspect_missing_ref_exits_nonzero(tmp_path, capsys):
 
 def test_results_table(tmp_path, capsys):
     cfg = _config(tmp_path)
-    ref = _seed(tmp_path)
+    ref = _seed(tmp_path, source_server="echo_a")
     main(["results", "--config", cfg])
     out = capsys.readouterr().out
     assert "REF" in out and ref in out and "application/json" in out
+    assert "SERVER" in out and "echo_a" in out
 
 
 def test_stats_shows_avoided_bytes(tmp_path, capsys):
@@ -100,3 +104,49 @@ def test_clean_removes_only_expired(tmp_path, capsys, monkeypatch):
     assert "Removed 1 expired result(s)." in capsys.readouterr().out
     with pytest.raises(SystemExit):
         main(["inspect", ref, "--config", cfg])
+
+
+def test_pin_unpin_extend_cli(tmp_path, capsys):
+    cfg = _config(tmp_path)
+    ref = _seed(tmp_path)
+
+    main(["pin", ref, "--config", cfg])
+    assert json.loads(capsys.readouterr().out)["pinned"] is True
+
+    main(["inspect", ref, "--config", cfg])
+    assert json.loads(capsys.readouterr().out)["pinned"] is True
+
+    main(["extend", ref, "--ttl-seconds", "120", "--config", cfg])
+    extended = json.loads(capsys.readouterr().out)
+    assert extended["pinned"] is True
+    assert extended["expires_at"] != ""
+
+    main(["unpin", ref, "--config", cfg])
+    assert json.loads(capsys.readouterr().out)["pinned"] is False
+
+
+def test_extend_rejects_invalid_ttl(tmp_path, capsys):
+    cfg = _config(tmp_path)
+    ref = _seed(tmp_path)
+    for value in ("0", "-5"):
+        with pytest.raises(SystemExit) as exc:
+            main(["extend", ref, "--ttl-seconds", value, "--config", cfg])
+        assert exc.value.code == 1
+        assert "ttl_seconds" in capsys.readouterr().err
+
+
+def test_results_table_shows_pinned(tmp_path, capsys):
+    cfg = _config(tmp_path)
+    ref = _seed(tmp_path)
+    main(["pin", ref, "--config", cfg])
+    capsys.readouterr()
+    main(["results", "--config", cfg])
+    out = capsys.readouterr().out
+    assert "PIN" in out and "yes" in out
+
+
+def test_stats_shows_pinned_results(tmp_path, capsys):
+    cfg = _config(tmp_path)
+    _seed(tmp_path)
+    main(["stats", "--config", cfg])
+    assert "Pinned results:" in capsys.readouterr().out

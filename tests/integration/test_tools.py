@@ -32,6 +32,9 @@ async def test_control_tools_listed_and_not_downstream(tmp_path):
             "toolpipe_read_result",
             "toolpipe_select_result",
             "toolpipe_search_result",
+            "toolpipe_pin_result",
+            "toolpipe_unpin_result",
+            "toolpipe_extend_result",
             "toolpipe_release_result",
         ):
             assert name in names
@@ -50,6 +53,7 @@ async def test_inspect_and_invalid_ref(tmp_path):
             assert info.structured_content["content_type"] == "application/json"
             assert info.structured_content["source_tool"] == "db_query"
             assert info.structured_content["preview"] is None  # stored without preview
+            assert info.structured_content["pinned"] is False
             with pytest.raises(Exception, match="not found"):
                 await client.call_tool("toolpipe_inspect_result", {"ref": "res_nope"})
     finally:
@@ -156,5 +160,58 @@ async def test_release_removes_access(tmp_path):
             assert out.structured_content == {"released": True, "ref": ref}
             with pytest.raises(Exception, match="not found"):
                 await client.call_tool("toolpipe_inspect_result", {"ref": ref})
+    finally:
+        app.close()
+
+
+async def test_lifecycle_tools_pin_unpin_extend(tmp_path):
+    app = await _make_app(tmp_path)
+    try:
+        ref = await _store_json(app)
+        async with Client(app.mcp) as client:
+            pinned = await client.call_tool("toolpipe_pin_result", {"ref": ref})
+            assert pinned.structured_content is not None
+            assert pinned.structured_content["pinned"] is True
+            assert app.manager.inspect(ref).pinned is True
+
+            inspected = await client.call_tool("toolpipe_inspect_result", {"ref": ref})
+            assert inspected.structured_content is not None
+            assert inspected.structured_content["pinned"] is True
+
+            extended = await client.call_tool(
+                "toolpipe_extend_result", {"ref": ref, "ttl_seconds": 120}
+            )
+            assert extended.structured_content is not None
+            assert extended.structured_content["pinned"] is True
+
+            unpinned = await client.call_tool("toolpipe_unpin_result", {"ref": ref})
+            assert unpinned.structured_content is not None
+            assert unpinned.structured_content["pinned"] is False
+            assert app.manager.inspect(ref).pinned is False
+
+            with pytest.raises(Exception, match="ttl_seconds"):
+                await client.call_tool("toolpipe_extend_result", {"ref": ref, "ttl_seconds": 0})
+    finally:
+        app.close()
+
+
+async def test_pinned_result_survives_startup_cleanup(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    import toolpipe.results.store as store_mod
+    from toolpipe.results.cleanup import run_startup_cleanup
+    from toolpipe.utils.time import utc_now
+
+    config = ToolPipeConfig(
+        results=ResultSettings(storage_dir=str(tmp_path / ".toolpipe"), ttl_seconds=1)
+    )
+    app = await create_app(config)
+    try:
+        ref = app.manager.store(b"keep", "text/plain", "t").ref
+        app.manager.pin(ref)
+        real = utc_now()
+        monkeypatch.setattr(store_mod, "utc_now", lambda: real + timedelta(seconds=10))
+        assert run_startup_cleanup(app.manager) == 0
+        assert app.manager.inspect(ref).pinned is True
     finally:
         app.close()
